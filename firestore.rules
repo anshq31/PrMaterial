@@ -1,0 +1,640 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // groups/{groupId}/requests/{requestId} stores status in
+    // DRAFT, SUBMITTED, UNDER_REVIEW, APPROVED, PR_RAISED, REJECTED,
+    // or COMPLETED. Status changes require a statusHistory event.
+    // groups/{groupId}/inventory/{requestId_itemId} stores each source item
+    // when its request transitions PR_RAISED -> COMPLETED.
+    // All group members can read inventory. A member can release only their
+    // own taken mark; owners can release any mark.
+    // sharedAssetSections is the signed-in users' shared equipment directory.
+    // Legacy assetProfiles remain readable while data is copied into shared folders.
+
+    function signedIn() { return request.auth != null; }
+    function memberPath(groupId, uid) {
+      return /databases/$(database)/documents/groups/$(groupId)/members/$(uid);
+    }
+    function groupPath(groupId) {
+      return /databases/$(database)/documents/groups/$(groupId);
+    }
+    function isMember(groupId) {
+      return signedIn()
+        && exists(memberPath(groupId, request.auth.uid))
+        && get(groupPath(groupId)).data.isActive == true;
+    }
+    function isOwner(groupId) {
+      return isMember(groupId) && get(memberPath(groupId, request.auth.uid)).data.role == 'OWNER';
+    }
+    function requestPath(groupId, requestId) {
+      return /databases/$(database)/documents/groups/$(groupId)/requests/$(requestId);
+    }
+    function inventoryDocumentPath(groupId, inventoryId) {
+      return /databases/$(database)/documents/groups/$(groupId)/inventory/$(inventoryId);
+    }
+    function transitionPath(groupId, requestId, transitionId) {
+      return /databases/$(database)/documents/groups/$(groupId)/requests/$(requestId)/statusHistory/$(transitionId);
+    }
+    function validAssetProfile(uid) {
+      return request.resource.data.keys().hasAll(['userId', 'name', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['userId', 'name', 'createdAt', 'updatedAt'])
+        && request.resource.data.userId == uid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 120
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+    }
+    function validAssetSection(sectionId) {
+      return request.resource.data.keys().hasAll(['sectionId', 'sectionName', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['sectionId', 'sectionName', 'createdAt', 'updatedAt'])
+        && request.resource.data.sectionId == sectionId
+        && request.resource.data.sectionName is string
+        && request.resource.data.sectionName.size() > 0 && request.resource.data.sectionName.size() <= 100
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+    }
+    function validAssetLine(sectionId, lineId) {
+      return request.resource.data.keys().hasAll(['sectionId', 'lineId', 'lineNumber', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['sectionId', 'lineId', 'lineNumber', 'createdAt', 'updatedAt'])
+        && request.resource.data.sectionId == sectionId
+        && request.resource.data.lineId == lineId
+        && request.resource.data.lineNumber is string
+        && request.resource.data.lineNumber.size() > 0 && request.resource.data.lineNumber.size() <= 100
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+    }
+    function stableAssetId(value) {
+      return hashing.sha256(value.trim().lower().toUtf8()).toHexString()[0:32].lower();
+    }
+    function validSharedSection(sectionId) {
+      return validAssetSection(sectionId)
+        && request.resource.data.sectionName in ['Soap Section', 'Cream Section', 'Liquid Section']
+        && sectionId == stableAssetId(request.resource.data.sectionName);
+    }
+    function validSharedLine(sectionId, lineId) {
+      return validAssetLine(sectionId, lineId)
+        && lineId == stableAssetId(request.resource.data.lineNumber);
+    }
+    function validMachine(machineId) {
+      return request.resource.data.keys().hasAll([
+          'machineId', 'modelNumber', 'manufacturer',
+          'manufacturingYear', 'serialNumber', 'spareNumbers', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'machineId', 'modelNumber', 'manufacturer',
+          'manufacturingYear', 'serialNumber', 'spareNumbers', 'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.machineId == machineId
+        && request.resource.data.modelNumber is string
+        && request.resource.data.modelNumber.size() > 0 && request.resource.data.modelNumber.size() <= 100
+        && request.resource.data.manufacturer is string
+        && request.resource.data.manufacturer.size() > 0 && request.resource.data.manufacturer.size() <= 120
+        && request.resource.data.manufacturingYear is int
+        && request.resource.data.manufacturingYear >= 1800 && request.resource.data.manufacturingYear <= 2100
+        && request.resource.data.serialNumber is string
+        && request.resource.data.serialNumber.size() > 0 && request.resource.data.serialNumber.size() <= 120
+        && request.resource.data.spareNumbers is list
+        && request.resource.data.spareNumbers.size() <= 200
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+    }
+    function validSharedMachine(machineId) {
+      return validMachine(machineId)
+        && machineId == stableAssetId(
+          request.resource.data.manufacturer.trim().lower() + '|'
+          + request.resource.data.modelNumber.trim().lower() + '|'
+          + string(request.resource.data.manufacturingYear) + '|'
+          + request.resource.data.serialNumber.trim().lower());
+    }
+    function validSpare(spareId) {
+      return request.resource.data.keys().hasAll(['spareId', 'spareNumber', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['spareId', 'spareNumber', 'createdAt', 'updatedAt'])
+        && request.resource.data.spareId == spareId
+        && request.resource.data.spareNumber is string
+        && request.resource.data.spareNumber.size() > 0
+        && request.resource.data.spareNumber.size() <= 120
+        && request.resource.data.createdAt is timestamp
+        && request.resource.data.updatedAt is timestamp;
+    }
+    function validSharedSpare(spareId) {
+      return validSpare(spareId)
+        && spareId == stableAssetId(request.resource.data.spareNumber);
+    }
+    function assetMachinePath(uid, sectionId, lineId, machineId) {
+      return /databases/$(database)/documents/assetProfiles/$(uid)/sections/$(sectionId)/lines/$(lineId)/machines/$(machineId);
+    }
+    function sharedAssetMachinePath(sectionId, lineId, machineId) {
+      return /databases/$(database)/documents/sharedAssetSections/$(sectionId)/lines/$(lineId)/machines/$(machineId);
+    }
+    function transitionExists(groupId, requestId) {
+      let eventId = request.resource.data.lastTransitionId;
+      let eventPath = transitionPath(groupId, requestId, eventId);
+      return eventId is string && existsAfter(eventPath)
+        && getAfter(eventPath).data.changedBy == request.auth.uid
+        && getAfter(eventPath).data.toStatus == request.resource.data.status
+        && getAfter(eventPath).data.fromStatus == resource.data.status;
+    }
+    function ownerTransitionAllowed(from, to) {
+      return (from == 'SUBMITTED' && to in ['UNDER_REVIEW', 'APPROVED', 'REJECTED', 'DRAFT'])
+        || (from == 'UNDER_REVIEW' && to in ['APPROVED', 'REJECTED', 'DRAFT'])
+        || (from == 'APPROVED' && to in ['PR_RAISED', 'DRAFT'])
+        || (from == 'PR_RAISED' && to in ['COMPLETED', 'DRAFT'])
+        || (from == 'REJECTED' && to == 'DRAFT');
+    }
+    function optionalStringWithin(value, maxLength) {
+      return value == null || (value is string && value.size() <= maxLength);
+    }
+    function validInventoryFields(groupId, inventoryId) {
+      return request.resource.data.keys().hasAll([
+          'inventoryId', 'groupId', 'sourceRequestId', 'sourceRequestTitle',
+          'sourceItemId', 'sequence', 'date', 'description', 'model',
+          'partNumber', 'uom', 'quantity', 'requesterId', 'requesterName',
+          'remark', 'addedAt', 'updatedAt', 'isTaken', 'takenByUid', 'takenAt',
+          'takenQuantity'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'inventoryId', 'groupId', 'sourceRequestId', 'sourceRequestTitle',
+          'sourceItemId', 'sequence', 'date', 'description', 'model',
+          'partNumber', 'uom', 'quantity', 'requesterId', 'requesterName',
+          'remark', 'addedAt', 'updatedAt', 'isTaken', 'takenByUid', 'takenAt',
+          'takenQuantity', 'inventorySection', 'entryType'
+        ])
+        && request.resource.data.inventoryId == inventoryId
+        && request.resource.data.groupId == groupId
+        && request.resource.data.sourceRequestId is string
+        && request.resource.data.sourceRequestId.size() > 0
+        && request.resource.data.sourceItemId is string
+        && request.resource.data.sourceItemId.size() > 0
+        && (!request.resource.data.keys().hasAny(['inventorySection'])
+          || request.resource.data.inventorySection in ['PU Belts', 'Bearing', 'Spares'])
+        && (!request.resource.data.keys().hasAny(['entryType'])
+          || request.resource.data.entryType in ['REQUEST', 'CUSTOM'])
+        && inventoryId == request.resource.data.sourceRequestId + '_' + request.resource.data.sourceItemId
+        && (request.resource.data.sourceRequestTitle == null
+          || (request.resource.data.sourceRequestTitle is string && request.resource.data.sourceRequestTitle.size() <= 120))
+        && request.resource.data.sequence is int && request.resource.data.sequence > 0
+        && request.resource.data.date is string && request.resource.data.date.size() == 10
+        && request.resource.data.description is string
+        && request.resource.data.description.size() > 0 && request.resource.data.description.size() <= 500
+        && (request.resource.data.model == null
+          || (request.resource.data.model is string && request.resource.data.model.size() <= 100))
+        && (request.resource.data.partNumber == null
+          || (request.resource.data.partNumber is string && request.resource.data.partNumber.size() <= 100))
+        && request.resource.data.uom in ['NOS', 'KG', 'LITRE', 'METER', 'BOX', 'SET', 'PAIR', 'OTHER']
+        && request.resource.data.quantity is number
+        && request.resource.data.quantity > 0 && request.resource.data.quantity <= 1000000
+        && request.resource.data.requesterId is string && request.resource.data.requesterId.size() > 0
+        && request.resource.data.requesterName is string
+        && request.resource.data.requesterName.size() > 0 && request.resource.data.requesterName.size() <= 120
+        && (request.resource.data.remark == null
+          || (request.resource.data.remark is string && request.resource.data.remark.size() <= 500))
+        && request.resource.data.addedAt is timestamp
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.isTaken is bool
+        && (request.resource.data.takenByUid == null || request.resource.data.takenByUid is string)
+        && (request.resource.data.takenAt == null || request.resource.data.takenAt is timestamp)
+        && (!request.resource.data.keys().hasAny(['takenQuantity'])
+          || (request.resource.data.takenQuantity is number
+            && request.resource.data.takenQuantity >= 0
+            && request.resource.data.takenQuantity <= request.resource.data.quantity));
+    }
+    function inventorySourceIsCompleted(groupId) {
+      let requestId = request.resource.data.sourceRequestId;
+      let parent = requestPath(groupId, requestId);
+      let parentData = getAfter(parent).data;
+      let sourceItem = parentData.itemsById.get(request.resource.data.sourceItemId, {});
+      return parentData.status == 'COMPLETED'
+        && sourceItem.itemId == request.resource.data.sourceItemId
+        && sourceItem.sequence == request.resource.data.sequence
+        && sourceItem.date == request.resource.data.date
+        && sourceItem.description == request.resource.data.description
+        && sourceItem.model == request.resource.data.model
+        && sourceItem.partNumber == request.resource.data.partNumber
+        && sourceItem.uom == request.resource.data.uom
+        && sourceItem.quantity == request.resource.data.quantity
+        && sourceItem.inventorySection == request.resource.data.inventorySection
+        && sourceItem.remark == request.resource.data.remark
+        && parentData.createdBy == request.resource.data.requesterId
+        && parentData.createdByName == request.resource.data.requesterName
+        && parentData.title == request.resource.data.sourceRequestTitle;
+    }
+    function validRequestStockAddedEvent(groupId) {
+      let data = request.resource.data;
+      let source = requestPath(groupId, data.requestId);
+      return data.requestId is string
+        && data.inventoryId == null
+        && data.inventorySection == 'Multiple'
+        && data.quantity == 0
+        && data.itemCount is int && data.itemCount > 0 && data.itemCount <= 400
+        && isOwner(groupId)
+        && get(source).data.status == 'PR_RAISED'
+        && get(source).data.itemCount == data.itemCount
+        && getAfter(source).data.status == 'COMPLETED'
+        && getAfter(source).data.itemCount == data.itemCount;
+    }
+    function validCustomStockAddedEvent(groupId) {
+      let data = request.resource.data;
+      let item = getAfter(inventoryDocumentPath(groupId, data.inventoryId)).data;
+      return data.inventoryId is string
+        && data.requestId == null
+        && data.itemCount == 1
+        && data.quantity is number && data.quantity > 0
+        && data.inventorySection in ['PU Belts', 'Bearing', 'Spares']
+        && item.entryType == 'CUSTOM'
+        && item.requesterId == request.auth.uid
+        && item.quantity == data.quantity
+        && item.description == data.itemName
+        && item.inventorySection == data.inventorySection;
+    }
+    function validInventoryAdjustmentEvent(groupId) {
+      let data = request.resource.data;
+      let path = inventoryDocumentPath(groupId, data.inventoryId);
+      let before = get(path).data;
+      let after = getAfter(path).data;
+      let previousTaken = before.get('takenQuantity', before.get('isTaken', false) ? before.quantity : 0);
+      let currentTaken = after.get('takenQuantity', after.get('isTaken', false) ? after.quantity : 0);
+      return data.inventoryId is string
+        && data.requestId == null
+        && data.itemCount == 1
+        && data.quantity is number && data.quantity > 0
+        && before.description == data.itemName
+        && before.inventorySection == data.inventorySection
+        && ((data.type == 'STOCK_TAKEN' && currentTaken > previousTaken
+              && currentTaken - previousTaken == data.quantity)
+          || (data.type == 'STOCK_RETURNED' && currentTaken < previousTaken
+              && previousTaken - currentTaken == data.quantity));
+    }
+    function validInventoryEvent(groupId, eventId) {
+      return request.resource.data.keys().hasAll([
+          'eventId', 'type', 'inventoryId', 'itemName', 'inventorySection', 'quantity',
+          'itemCount', 'requestId', 'actorId', 'actorName', 'createdAt'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'eventId', 'type', 'inventoryId', 'itemName', 'inventorySection', 'quantity',
+          'itemCount', 'requestId', 'actorId', 'actorName', 'createdAt'
+        ])
+        && request.resource.data.eventId == eventId
+        && request.resource.data.actorId == request.auth.uid
+        && request.resource.data.actorName is string
+        && request.resource.data.actorName.size() > 0 && request.resource.data.actorName.size() <= 120
+        && request.resource.data.itemName is string
+        && request.resource.data.itemName.size() > 0 && request.resource.data.itemName.size() <= 120
+        && request.resource.data.createdAt == request.time
+        && ((request.resource.data.type == 'REQUEST_STOCK_ADDED'
+              && request.resource.data.inventorySection == 'Multiple'
+              && validRequestStockAddedEvent(groupId))
+          || (request.resource.data.type == 'STOCK_ADDED'
+              && validCustomStockAddedEvent(groupId))
+          || (request.resource.data.type in ['STOCK_TAKEN', 'STOCK_RETURNED']
+              && isMember(groupId)
+              && validInventoryAdjustmentEvent(groupId)));
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 120
+        && request.resource.data.email == request.auth.token.email;
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 120
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'email']);
+      allow delete: if false;
+
+      match /groupRefs/{groupId} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow create: if signedIn() && request.auth.uid == uid
+          && request.resource.data.groupId == groupId
+          && existsAfter(memberPath(groupId, uid))
+          && getAfter(memberPath(groupId, uid)).data.userId == uid;
+        allow update: if false;
+        allow delete: if signedIn() && request.auth.uid == uid
+          && resource.data.groupId == groupId
+          && getAfter(groupPath(groupId)).data.isActive == false;
+      }
+    }
+
+    match /joinCodes/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.groupId is string
+        && existsAfter(groupPath(request.resource.data.groupId))
+        && getAfter(groupPath(request.resource.data.groupId)).data.ownerId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/groups/$(request.resource.data.groupId)/private/settings).data.joinCode == code;
+      allow update, delete: if false;
+    }
+
+    match /assetProfiles/{uid} {
+      allow get, list: if signedIn();
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && validAssetProfile(uid)
+        && request.resource.data.name == get(/databases/$(database)/documents/users/$(uid)).data.name
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.name == get(/databases/$(database)/documents/users/$(uid)).data.name
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'updatedAt']);
+      allow delete: if false;
+
+      match /sections/{sectionId} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && exists(/databases/$(database)/documents/assetProfiles/$(uid))
+          && validAssetSection(sectionId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update, delete: if false;
+
+        match /lines/{lineId} {
+          allow read: if signedIn();
+          allow create: if signedIn()
+            && exists(/databases/$(database)/documents/assetProfiles/$(uid)/sections/$(sectionId))
+            && validAssetLine(sectionId, lineId)
+            && request.resource.data.createdAt == request.time
+            && request.resource.data.updatedAt == request.time;
+          allow update, delete: if false;
+
+          match /machines/{machineId} {
+            allow read: if signedIn();
+            allow create: if signedIn()
+              && exists(/databases/$(database)/documents/assetProfiles/$(uid)/sections/$(sectionId))
+              && exists(/databases/$(database)/documents/assetProfiles/$(uid)/sections/$(sectionId)/lines/$(lineId))
+              && validMachine(machineId)
+              && request.resource.data.createdAt == request.time
+              && request.resource.data.updatedAt == request.time;
+            allow update: if signedIn()
+              && validMachine(machineId)
+              && request.resource.data.createdAt == resource.data.createdAt
+              && request.resource.data.updatedAt == request.time
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'modelNumber', 'manufacturer', 'manufacturingYear', 'serialNumber', 'updatedAt'
+              ]);
+            allow delete: if signedIn();
+
+            match /spares/{spareId} {
+              allow read: if signedIn();
+              allow create: if signedIn()
+                && existsAfter(assetMachinePath(uid, sectionId, lineId, machineId))
+                && validSpare(spareId)
+                && request.resource.data.createdAt == request.time
+                && request.resource.data.updatedAt == request.time;
+              allow update: if signedIn()
+                && validSpare(spareId)
+                && request.resource.data.createdAt == resource.data.createdAt
+                && request.resource.data.updatedAt == request.time
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['spareNumber', 'updatedAt']);
+              allow delete: if signedIn();
+            }
+          }
+        }
+      }
+    }
+
+    // Shared equipment folders replace the old per-user banner directory.
+    // Legacy assetProfiles remain readable so the app can copy existing records.
+    match /sharedAssetSections/{sectionId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && validSharedSection(sectionId)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update, delete: if false;
+
+      match /lines/{lineId} {
+        allow read: if signedIn();
+        allow create: if signedIn()
+          && exists(/databases/$(database)/documents/sharedAssetSections/$(sectionId))
+          && validSharedLine(sectionId, lineId)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update, delete: if false;
+
+        match /machines/{machineId} {
+          allow read: if signedIn();
+          allow create: if signedIn()
+            && exists(/databases/$(database)/documents/sharedAssetSections/$(sectionId))
+            && exists(/databases/$(database)/documents/sharedAssetSections/$(sectionId)/lines/$(lineId))
+            && validSharedMachine(machineId)
+            && request.resource.data.createdAt == request.time
+            && request.resource.data.updatedAt == request.time;
+          allow update: if signedIn()
+            && validSharedMachine(machineId)
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.updatedAt == request.time
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'modelNumber', 'manufacturer', 'manufacturingYear', 'serialNumber', 'spareNumbers', 'updatedAt'
+            ]);
+          allow delete: if signedIn();
+
+          match /spares/{spareId} {
+            allow read: if signedIn();
+            allow create: if signedIn()
+              && existsAfter(sharedAssetMachinePath(sectionId, lineId, machineId))
+              && validSharedSpare(spareId)
+              && request.resource.data.createdAt == request.time
+              && request.resource.data.updatedAt == request.time;
+            allow update: if signedIn()
+              && validSharedSpare(spareId)
+              && request.resource.data.createdAt == resource.data.createdAt
+              && request.resource.data.updatedAt == request.time
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['spareNumber', 'updatedAt']);
+            allow delete: if signedIn();
+          }
+        }
+      }
+    }
+
+    match /assetDirectoryMigrations/{migrationId} {
+      allow get: if signedIn() && (request.auth.uid == migrationId || migrationId == 'shared');
+      allow create: if signedIn()
+        && migrationId == 'shared'
+        && request.resource.data.keys().hasAll(['userId', 'migratedAt'])
+        && request.resource.data.keys().hasOnly(['userId', 'migratedAt'])
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.migratedAt == request.time;
+      allow update, delete, list: if false;
+    }
+
+    match /groups/{groupId} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.groupId == groupId
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.organisationName is string
+        && request.resource.data.organisationName.size() > 0
+        && existsAfter(memberPath(groupId, request.auth.uid))
+        && getAfter(memberPath(groupId, request.auth.uid)).data.role == 'OWNER'
+        && getAfter(memberPath(groupId, request.auth.uid)).data.userId == request.auth.uid
+        && existsAfter(/databases/$(database)/documents/groups/$(groupId)/private/settings)
+        && existsAfter(/databases/$(database)/documents/joinCodes/$(getAfter(/databases/$(database)/documents/groups/$(groupId)/private/settings).data.joinCode));
+      allow update: if isOwner(groupId)
+        && resource.data.isActive == true
+        && request.resource.data.isActive == false
+        && request.resource.data.deletedBy == request.auth.uid
+        && request.resource.data.deletedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isActive', 'deletedAt', 'deletedBy']);
+      allow delete: if false;
+
+      match /private/{privateId} {
+        allow read: if isOwner(groupId);
+        allow create: if signedIn() && privateId == 'settings'
+          && getAfter(groupPath(groupId)).data.ownerId == request.auth.uid
+          && request.resource.data.joinCode is string
+          && getAfter(/databases/$(database)/documents/joinCodes/$(request.resource.data.joinCode)).data.groupId == groupId;
+        allow update, delete: if false;
+      }
+
+      match /members/{uid} {
+        allow get: if isOwner(groupId) || (signedIn() && request.auth.uid == uid);
+        allow list: if isOwner(groupId);
+        allow create: if signedIn() && request.resource.data.userId == uid
+          && ((uid == request.auth.uid
+              && request.resource.data.role == 'OWNER'
+              && getAfter(groupPath(groupId)).data.ownerId == uid)
+            || (uid == request.auth.uid
+              && request.resource.data.role == 'MEMBER'
+              && request.resource.data.joinedWithCode is string
+              && get(/databases/$(database)/documents/joinCodes/$(request.resource.data.joinedWithCode)).data.groupId == groupId
+              && get(groupPath(groupId)).data.isActive == true));
+        allow update, delete: if false;
+      }
+
+      match /requests/{requestId} {
+        allow read: if isMember(groupId);
+        allow create: if isMember(groupId)
+          && request.resource.data.requestId == requestId
+          && request.resource.data.groupId == groupId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.createdByName == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.name
+          && request.resource.data.createdByName.size() <= 120
+          && (request.resource.data.title == null
+            || (request.resource.data.title is string && request.resource.data.title.size() <= 120))
+          && request.resource.data.itemCount == 0
+          && request.resource.data.itemsById is map
+          && request.resource.data.itemsById.keys().size() == 0
+          && request.resource.data.status == 'DRAFT'
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if isMember(groupId) && request.resource.data.updatedAt == request.time && (
+          (resource.data.createdBy == request.auth.uid
+            && resource.data.status == 'DRAFT'
+            && (request.resource.data.title == null
+              || (request.resource.data.title is string && request.resource.data.title.size() <= 120))
+            && (request.resource.data.status != 'COMPLETED'
+              || (request.resource.data.itemCount is int
+                && request.resource.data.itemCount >= 0 && request.resource.data.itemCount <= 400
+                && request.resource.data.itemsById is map
+                && request.resource.data.itemsById.keys().size() == request.resource.data.itemCount))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+              ['title', 'itemCount', 'updatedAt', 'status', 'modificationRequest', 'lastTransitionId'])
+            && (request.resource.data.status == 'DRAFT'
+              || (request.resource.data.status == 'SUBMITTED' && transitionExists(groupId, requestId))))
+          || (isOwner(groupId)
+            && ownerTransitionAllowed(resource.data.status, request.resource.data.status)
+            && transitionExists(groupId, requestId)
+            && (request.resource.data.status != 'DRAFT'
+              || (request.resource.data.modificationRequest.requestedBy == request.auth.uid
+                && request.resource.data.modificationRequest.note is string
+                && request.resource.data.modificationRequest.note.size() > 0))
+            && request.resource.data.itemCount is int
+            && request.resource.data.itemCount >= 0 && request.resource.data.itemCount <= 400
+            && request.resource.data.itemsById is map
+            && request.resource.data.itemsById.keys().size() == request.resource.data.itemCount
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+              ['status', 'itemCount', 'itemsById', 'updatedAt', 'modificationRequest', 'lastTransitionId']))
+        );
+        allow delete: if isMember(groupId) && resource.data.createdBy == request.auth.uid
+          && resource.data.status == 'DRAFT' && !resource.data.keys().hasAny(['lastTransitionId']);
+
+        match /items/{itemId} {
+          allow read: if isMember(groupId);
+          allow create, update: if isMember(groupId)
+            && get(requestPath(groupId, requestId)).data.createdBy == request.auth.uid
+            && get(requestPath(groupId, requestId)).data.status == 'DRAFT'
+            && request.resource.data.keys().hasAll(['itemId', 'sequence', 'date', 'description', 'uom', 'quantity'])
+            && request.resource.data.keys().hasOnly([
+              'itemId', 'sequence', 'date', 'description', 'model', 'partNumber', 'uom', 'quantity', 'remark', 'inventorySection'
+            ])
+            && request.resource.data.itemId == itemId
+            && getAfter(requestPath(groupId, requestId)).data.itemsById.get(itemId, {}) == request.resource.data
+            && request.resource.data.sequence is int && request.resource.data.sequence > 0
+            && request.resource.data.date is string && request.resource.data.date.size() == 10
+            && request.resource.data.description is string
+            && request.resource.data.description.size() > 0 && request.resource.data.description.size() <= 500
+            && optionalStringWithin(request.resource.data.get('model', null), 100)
+            && optionalStringWithin(request.resource.data.get('partNumber', null), 100)
+            && optionalStringWithin(request.resource.data.get('remark', null), 500)
+            && (!request.resource.data.keys().hasAny(['inventorySection'])
+              || request.resource.data.inventorySection in ['PU Belts', 'Bearing', 'Spares'])
+            && request.resource.data.uom in ['NOS', 'KG', 'LITRE', 'METER', 'BOX', 'SET', 'PAIR', 'OTHER']
+            && request.resource.data.quantity is number
+            && request.resource.data.quantity > 0 && request.resource.data.quantity <= 1000000;
+          allow delete: if isMember(groupId)
+            && get(requestPath(groupId, requestId)).data.createdBy == request.auth.uid
+            && get(requestPath(groupId, requestId)).data.status == 'DRAFT'
+            && (!existsAfter(requestPath(groupId, requestId))
+              || !getAfter(requestPath(groupId, requestId)).data.itemsById.keys().hasAny([itemId]));
+        }
+
+        match /statusHistory/{transitionId} {
+          allow read: if isMember(groupId);
+          allow create: if isMember(groupId)
+            && request.resource.data.changedBy == request.auth.uid
+            && request.resource.data.changedAt == request.time
+            && getAfter(requestPath(groupId, requestId)).data.lastTransitionId == transitionId
+            && getAfter(requestPath(groupId, requestId)).data.status == request.resource.data.toStatus
+            && get(requestPath(groupId, requestId)).data.status == request.resource.data.fromStatus
+            && ((isOwner(groupId) && ownerTransitionAllowed(request.resource.data.fromStatus, request.resource.data.toStatus))
+              || (get(requestPath(groupId, requestId)).data.createdBy == request.auth.uid
+                && request.resource.data.fromStatus == 'DRAFT'
+                && request.resource.data.toStatus == 'SUBMITTED'));
+          allow update, delete: if false;
+        }
+      }
+
+      match /inventory/{inventoryId} {
+        allow read: if isMember(groupId);
+        allow create: if isMember(groupId)
+          && validInventoryFields(groupId, inventoryId)
+          && request.resource.data.addedAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.isTaken == false
+          && request.resource.data.takenByUid == null
+          && request.resource.data.takenAt == null
+          && request.resource.data.takenQuantity == 0
+          && request.resource.data.inventorySection in ['PU Belts', 'Bearing', 'Spares']
+          && ((request.resource.data.entryType == 'REQUEST' && inventorySourceIsCompleted(groupId))
+            || (request.resource.data.entryType == 'CUSTOM'
+              && request.resource.data.sourceRequestId == 'custom'
+              && request.resource.data.requesterId == request.auth.uid
+              && inventoryId == 'custom_' + request.resource.data.sourceItemId));
+        allow update: if isMember(groupId)
+          && validInventoryFields(groupId, inventoryId)
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.takenQuantity is number
+          && request.resource.data.takenQuantity >= 0
+          && request.resource.data.takenQuantity <= request.resource.data.quantity
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+            ['takenQuantity', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /inventoryEvents/{eventId} {
+        allow read: if isMember(groupId);
+        allow create: if isMember(groupId) && validInventoryEvent(groupId, eventId);
+        allow update, delete: if false;
+      }
+    }
+  }
+}
